@@ -34,11 +34,29 @@ class Lora(nn.Module):
         return pd.unpad(torch.bmm(torch.bmm(pd.pad(x), B.transpose(1, 2)), A.transpose(1, 2)))
 
 
-def _fixed(A, B):
-    """a frozen float adapter A B ([E, N, r], [E, r, K]): the converter's closed-form correction (--frank)"""
-    f = Lora(A.shape[0], B.shape[2], A.shape[1], A.shape[2])
-    f.A, f.B = nn.Parameter(A.float(), requires_grad=False), nn.Parameter(B.float(), requires_grad=False)
-    return f
+class _Fixed(nn.Module):
+    """a frozen float adapter A B ([E, N, r], [E, r, K]): the converter's closed-form correction (--frank). The
+    converter's output bias is (W - W^) mu with W^ the ternary weight plus A B, while the ternary state stores
+    (W - T) mu, so the adapter acts on the centred input: A B (x - mu)"""
+    def __init__(self, A, B, mu=None):
+        super().__init__()
+        self.l = Lora(A.shape[0], B.shape[2], A.shape[1], A.shape[2])
+        self.l.A, self.l.B = nn.Parameter(A.float(), requires_grad=False), nn.Parameter(B.float(), requires_grad=False)
+        c = torch.zeros(A.shape[0], A.shape[1]) if mu is None else \
+            torch.einsum("enr,erk,ek->en", A.float(), B.float(), mu.float())
+        self.register_buffer("c", c)
+
+    def forward(self, x, offs=None):
+        y = self.l(x, offs)
+        if offs is None:
+            return y - self.c[0].to(y.dtype)
+        cnt = offs[1:] - offs[:-1]
+        e = torch.repeat_interleave(torch.arange(cnt.shape[0], device=x.device), cnt)
+        return y - self.c.to(y.dtype)[e]
+
+
+def _fixed(A, B, mu=None):
+    return _Fixed(A, B, mu)
 
 
 class Plus(nn.Module):
@@ -113,7 +131,7 @@ def student(cfg, li, blob, dt=torch.float32, lora=0, act_bits=8):
         if "fa" in st:
             st = dict(st)
             fa, fb = st.pop("fa"), st.pop("fb")
-            fix[name] = _fixed(fa.reshape(E, N, -1), fb.reshape(E, -1, K))
+            fix[name] = _fixed(fa.reshape(E, N, -1), fb.reshape(E, -1, K), st.get("in_mean"))
         kw = dict(act_bits=act_bits, centring="in_mean" in st,
                   adapter_rank=int(st["ad_cb"].shape[1]) if "ad_cb" in st else 0)
         t = TernaryExperts(E, K, N, **kw) if name in EXPERTS else TernLinear(K, N, **kw)
