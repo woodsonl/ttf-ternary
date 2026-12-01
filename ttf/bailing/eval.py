@@ -99,7 +99,7 @@ def main(argv=None):
     if a.prompt is None:
         ids = R.held_out(a.data)
         hs = stream((R.layer(i, a.act_bits, a.adapters) for i in range(n)), R.embed(ids), a.device, a.mb, log)
-        loss = R.loss(hs, ids, a.mb)
+        loss = C.eval_loss(R.rd, R.cfg, hs.cpu(), ids, R.Q, "cpu", 1)
         print(json.dumps({"held_out_loss": loss, "act_bits": a.act_bits, "adapters": a.adapters,
                           "windows": list(ids.shape), "layers": n}))
         return loss

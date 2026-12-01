@@ -34,6 +34,23 @@ class Lora(nn.Module):
         return pd.unpad(torch.bmm(torch.bmm(pd.pad(x), B.transpose(1, 2)), A.transpose(1, 2)))
 
 
+def _fixed(A, B):
+    """a frozen float adapter A B ([E, N, r], [E, r, K]): the converter's closed-form correction (--frank)"""
+    f = Lora(A.shape[0], B.shape[2], A.shape[1], A.shape[2])
+    f.A, f.B = nn.Parameter(A.float(), requires_grad=False), nn.Parameter(B.float(), requires_grad=False)
+    return f
+
+
+class Plus(nn.Module):
+    """a linear plus a frozen float adapter on its input"""
+    def __init__(self, m, f):
+        super().__init__()
+        self.m, self.f = m, f
+
+    def forward(self, x):
+        return self.m(x) + self.f(x)
+
+
 class Adapted(nn.Module):
     """a TernLinear plus its float adapter"""
     def __init__(self, t, r):
@@ -46,9 +63,10 @@ class Adapted(nn.Module):
 
 class Experts(nn.Module):
     """BailingHybridExperts' call (x [T, d], top-k index and weights [T, k]) on ternary gate+up and down"""
-    def __init__(self, act_fn, gate_up_proj, down_proj, r=0):
+    def __init__(self, act_fn, gate_up_proj, down_proj, r=0, lim=0, fixed=(None, None)):
         super().__init__()
-        self.act_fn, self.gate_up_proj, self.down_proj = act_fn, gate_up_proj, down_proj
+        self.act_fn, self.gate_up_proj, self.down_proj, self.lim = act_fn, gate_up_proj, down_proj, lim
+        self.fix_gu, self.fix_dn = fixed
         self.E = gate_up_proj.E
         self.lora_gu = Lora(self.E, gate_up_proj.K, gate_up_proj.N, r) if r else None
         self.lora_dn = Lora(self.E, down_proj.K, down_proj.N, r) if r else None
@@ -64,9 +82,13 @@ class Experts(nn.Module):
         h = self.gate_up_proj(xs, offs)
         if self.lora_gu is not None:
             h = h + self.lora_gu(xs, offs)
+        if self.fix_gu is not None:
+            h = h + self.fix_gu(xs, offs)
         gate, up = h.chunk(2, -1)
-        mid = self.act_fn(gate) * up
+        mid = C.act(gate, up, self.lim)
         o = self.down_proj(mid, offs)
+        if self.fix_dn is not None:
+            o = o + self.fix_dn(mid, offs)
         if self.lora_dn is not None:
             o = o + self.lora_dn(mid, offs)
         o = o * w.reshape(-1)[order, None].to(o.dtype)
@@ -82,12 +104,16 @@ def student(cfg, li, blob, dt=torch.float32, lora=0, act_bits=8):
     """blob: torch.load(OUT/L{li}.pt). The shell's float tensors in dt; the ternary modules' scales in fp32."""
     m = C.shell(cfg, li)
     L = m.layers[0]
-    tern = {}
+    tern, fix = {}, {}
     for name, st in blob.items():
         if name == "_float":
             continue
         E, N = st["row_scale"].shape
         K = st["col_scale"].shape[1]
+        if "fa" in st:
+            st = dict(st)
+            fa, fb = st.pop("fa"), st.pop("fb")
+            fix[name] = _fixed(fa.reshape(E, N, -1), fb.reshape(E, -1, K))
         kw = dict(act_bits=act_bits, centring="in_mean" in st,
                   adapter_rank=int(st["ad_cb"].shape[1]) if "ad_cb" in st else 0)
         t = TernaryExperts(E, K, N, **kw) if name in EXPERTS else TernLinear(K, N, **kw)
@@ -99,10 +125,17 @@ def student(cfg, li, blob, dt=torch.float32, lora=0, act_bits=8):
     left = [k for k in miss if not any(k == n or k.startswith(n + ".") for n in tern)]
     assert not left, f"L{li}: missing {left[:5]}"
     m.to(dt).requires_grad_(False)
+    n = cfg.num_hidden_layers
+    lim = (getattr(cfg, "expert_swiglu_limit_list", None) or [0] * n)[li]
+    slim = (getattr(cfg, "share_expert_swiglu_limit_list", None) or [0] * n)[li]
+    if hasattr(L.mlp, "shared_experts"):
+        C.set_limits(L.mlp, 0, slim)
     if EXPERTS[0] in tern:
-        L.mlp.experts = Experts(L.mlp.experts.act_fn, tern.pop(EXPERTS[0]), tern.pop(EXPERTS[1]), lora)
+        L.mlp.experts = Experts(L.mlp.experts.act_fn, tern.pop(EXPERTS[0]), tern.pop(EXPERTS[1]), lora, lim,
+                                (fix.pop(EXPERTS[0], None), fix.pop(EXPERTS[1], None)))
     for name, t in tern.items():
-        _set(L, name, Adapted(t, lora) if lora else t)
+        mod = Adapted(t, lora) if lora else t
+        _set(L, name, Plus(mod, fix.pop(name)) if name in fix else mod)
     return m.eval()
 
 
