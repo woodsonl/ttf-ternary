@@ -319,10 +319,21 @@ class _ExpertGemm(torch.autograd.Function):
         # exactly in fp32 (K * 128 < 2^24), as the core's int32 GEMM; then the scales in fp32, one rounding (the core's
         # tern_gemm_i8 returns bf16)
         cdt = torch.bfloat16 if x.is_cuda else torch.float32
-        W = None if isinstance(pd, _Grp) else mod.w_float(cdt)  # [E, N, K] (exact: trits)
+        W = None if isinstance(pd, _Grp) or (x.is_cuda and not mod.act_bits and not mod.capture) else mod.w_float(cdt)
         if isinstance(pd, _Grp):      # (exact int32 sums, then * xs * beta in fp32 and one rounding, in the epilogue)
             y = GGK.gg(xq, mod.w_float(torch.int8), True, pd.sch, rs=xs, es=mod.beta,
                        out_dtype=torch.bfloat16).to(x.dtype)
+        elif x.is_cuda and not mod.act_bits and not mod.capture:
+            # act_bits 0 at inference: one exact fp32 product per expert on its own rows, so no [E, C, K] padding to the
+            # hottest expert (which runs out of memory on a 512-expert layer)
+            acc = torch.zeros(xq.shape[0], mod.N, dtype=torch.float32, device=x.device)
+            a = 0
+            for e, c in enumerate(torch.bincount(pd.e_of, minlength=pd.E).tolist()):
+                if c:
+                    acc[a:a + c] = xq[a:a + c].float() @ unpack3(mod.wpacked[e:e + 1], mod.K)[0].float().T
+                a += c
+            y = acc * xs[:, None] * _ev(mod.beta, pd)[:, None]
+            y = (y.to(torch.bfloat16) if x.is_cuda else y).to(x.dtype)
         else:
             acc = pd.unpad(_bmm32(pd.pad(xq.to(cdt)), W.transpose(1, 2)))      # [T, N] fp32 (exact sums)
             y = acc * xs[:, None] * _ev(mod.beta, pd)[:, None]
