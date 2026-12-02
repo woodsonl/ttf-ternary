@@ -23,14 +23,20 @@ a time, everything else on the host:
 
 - `student.py`: one converted layer as a module. transformers' one-layer shell, `TernLinear` for each dense matrix,
   two `TernaryExperts` (gate_up, down) for the routed experts run sorted by expert, the rest from `_float`, all loaded
-  strictly. `teacher()` is the Hub layer folded as the converter folds it. `lora=r` adds a rank-r float adapter
-  (A at zero) beside every ternary matrix.
+  strictly. The converter's closed-form float adapters (`--frank`, keys `fa`, `fb`) load as frozen adapters acting on
+  the centred input, A B (x - mu), and the experts' SwiGLU clamp comes from the config's limit lists. `teacher()` is
+  the Hub layer folded as the converter folds it. `lora=r` adds a rank-r float adapter (A at zero) beside every
+  ternary matrix.
 - `eval.py`: the conversion's held-out windows through every layer, then `convert.eval_loss`'s head; `--prompt` does
   greedy generation. `--act-bits 0` turns off activation quantisation (the converter's own fake-quantised layer, the
   number in its `eval.json`); 8 is per-token int8, as the TTF kernels run.
+- `score.py`: WikiText-2 perplexity and MMLU 5-shot accuracy of a converted run, on the token rows, batching and head
+  arithmetic of `ttfconv.bailing.score` (the float model's scorer), one layer on the device at a time; the stream is
+  saved every few layers and resumes.
 - `train.py`: frozen-trit recovery. Teacher and student read the same input (the student's stream); the student's
   adapters take one AdamW step per layer per step on `|s - t|^2 / |t - h|^2`; optimizer state lives on the host.
-- `ttf/q38/moe.py`: `act_bits=0` in `TernaryExperts` (padded path only).
+- `ttf/q38/moe.py`: `act_bits=0` in `TernaryExperts`; on CUDA at inference, one expert at a time (each expert's trits
+  unpacked and multiplied on its own rows in fp32), so a 512-expert layer fits on a 16 GB GPU.
 - `ngram.py`: the n-gram recovery table (below). Every weight frozen; hashed 2-gram and 3-gram rows added to the
   residual stream entering chosen layers, trained by KL distillation from the float teacher with lazy host Adam on the
   touched rows; `--steps 0` is the closed-form ridge ablation; `--cache` keeps the teacher's training streams (the
@@ -60,6 +66,20 @@ step) recover 41% of the ternary-to-float gap (3.5622 to 2.9601 against a float 
 | held-out | 3.5622 | 3.2634 | 3.1398 | 3.0924 | 3.0673 | 3.0483 | 2.9835 | 2.9920 | 2.9737 | 2.9604 | 2.9601 |
 
 Mean layer KD loss went 0.2424 (step 1) to 0.1572 (step 200). The held-out loss is flat over the last 20 steps.
+
+### Ling-3.0-flash-Sante through the runtime
+
+The 512-window conversion with `--pool 1 --frank 16` (`ttf-conversion`, `docs/BAILING.md`), held-out loss on the
+conversion's 8 windows of 2048, `python -m ttf.bailing.eval HF OUT DATA --act-bits A --mb 1` on the RTX 5080:
+
+| path | held-out |
+|---|---|
+| converter `eval.json` ternary | 2.0321 |
+| runtime, `--act-bits 0` | 2.0320 |
+| runtime, `--act-bits 8` | 2.0291 |
+
+A forward pass over the 16,384 held-out tokens takes 0.5 s a layer at act 8. Greedy decoding of "The capital of France
+is" gives " Paris.".
 
 ### Unverified
 
