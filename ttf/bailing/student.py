@@ -47,12 +47,18 @@ class _Fixed(nn.Module):
         self.register_buffer("c", c)
 
     def forward(self, x, offs=None):
-        y = self.l(x, offs)
         if offs is None:
-            return y - self.c[0].to(y.dtype)
-        cnt = offs[1:] - offs[:-1]
-        e = torch.repeat_interleave(torch.arange(cnt.shape[0], device=x.device), cnt)
-        return y - self.c.to(y.dtype)[e]
+            return self.l(x) - self.c[0].to(x.dtype)
+        # one expert at a time on its own rows: padding every expert to the busiest one runs out of memory on a
+        # 512-expert layer for long inputs
+        A, B, c = self.l.A.to(x.dtype), self.l.B.to(x.dtype), self.c.to(x.dtype)
+        y = x.new_empty(x.shape[0], A.shape[1])
+        o = offs.tolist() if torch.is_tensor(offs) else list(offs)
+        for e in range(A.shape[0]):
+            a, b = o[e], o[e + 1]
+            if b > a:
+                y[a:b] = x[a:b] @ B[e].T @ A[e].T - c[e]
+        return y
 
 
 def _fixed(A, B, mu=None):
