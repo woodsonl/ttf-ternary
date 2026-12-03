@@ -101,3 +101,38 @@ def test_ngram_table(conv):
                    "--batch", "2", "--lr", "1e-3", "--device", "cpu"])
     assert len(res) == 2 and res[0]["seen"]["train"] == {2: 1.0, 3: 1.0} and res[0]["hit"]["train"] == {2: 1.0, 3: 1.0}
     assert all(np.isfinite(v) for r in res for v in r["loss"].values())
+
+
+def test_cached_greedy(conv):
+    """the cached, batched decoder (prompts of different lengths prefilled alone, merged, one leaving the batch early)
+    gives every prompt the greedy continuation of recomputing the whole sequence per token (without activation
+    quantisation: int8 rounding turns the kernels' 1e-7 differences into flipped codes on this random model)"""
+    from ttf.bailing import humaneval as H
+    d, out, _ = conv
+    R = E.Run(str(d), str(out), "cpu")
+    G = H.Gen(R, 0, "cpu", log=lambda *s: None)
+    data = np.fromfile(d / "data.bin", dtype=np.uint32).astype(np.int64)
+    prompts = [data[:7].tolist(), data[100:111].tolist(), data[200:203].tolist()]
+    new, stop = 6, [6, 3, 6]
+    got = H.greedy(G, prompts, new, stop=stop)
+    for p, g, n in zip(prompts, got, stop):
+        ids, ref = list(p), []
+        for _ in range(n):
+            hs = E.stream(G.layers, R.embed(torch.tensor([ids])), "cpu")
+            ref.append(int(R.logits(hs[0, -1:])[:, :R.cfg.vocab_size].argmax(-1)))
+            ids.append(ref[-1])
+        assert g == ref, (p, g, ref)
+
+
+def test_streamed_teachers(conv, tmp_path):
+    """the teachers read per layer and run on the unrotated stream train as the folded teachers do"""
+    d, out, _ = conv
+    args = [str(d), str(out), str(d / "data.bin")]
+    kw = ["--steps", "3", "--batch", "2", "--eval-every", "3", "--rank", "4", "--device", "cpu"]
+    a = TR.main(args + [str(tmp_path / "a")] + kw)
+    b = TR.main(args + [str(tmp_path / "b")] + kw + ["--stream-teachers"])
+    for x, y in zip(a, b):
+        for k in ("kd", "held_out"):
+            if k in x:
+                assert abs(x[k] - y[k]) < 1e-4 * abs(x[k]), (k, a, b)
+
