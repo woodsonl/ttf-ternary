@@ -14,7 +14,7 @@ is four spaces plus the stripped text. Score the output jsonl with human-eval's 
       [--max-tokens 768] [--limit N]
   python -m ttf.bailing.humaneval HF_DIR OUT --prompt-file P.txt --new 24     (ttf.bailing.eval --prompt's output)
 """
-import argparse, gzip, json, time
+import argparse, gzip, json, sys, time
 import torch
 import torch.nn.functional as F
 from transformers import DynamicCache
@@ -211,7 +211,7 @@ def main(argv=None):
     ap.add_argument("--problems", help="human-eval's HumanEval.jsonl.gz"); ap.add_argument("--prompt-file"); ap.add_argument("--new", type=int, default=24)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args(argv)
-    log = lambda *s: print(time.strftime("%H:%M:%S"), *s, flush=True)
+    log = lambda *s: print(time.strftime("%H:%M:%S"), *s, file=sys.stderr, flush=True)
     from transformers import PreTrainedTokenizerFast
     tok = PreTrainedTokenizerFast.from_pretrained(a.hf)
     R = Run(a.hf, a.out, a.device)
