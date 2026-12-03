@@ -136,3 +136,59 @@ def test_streamed_teachers(conv, tmp_path):
             if k in x:
                 assert abs(x[k] - y[k]) < 1e-4 * abs(x[k]), (k, a, b)
 
+
+def test_loop_adapter(conv, tmp_path):
+    """the loop adapter at zero is the stock model, LoopCD included; the streamed gradient matches autograd through the
+    whole looped model; training on the ternary students lowers the next-token loss, and the saved adapter reads back"""
+    import torch.nn.functional as F
+    from ttf.bailing import loop as LP
+    d, out, ev = conv
+    args = [str(d), str(out), str(d / "data.bin")]
+    z = LP.main(args + [str(tmp_path / "z"), "--steps", "0", "--rank", "4", "--device", "cpu"])
+    for b in ("ternary", "float"):
+        e = z["eval"][b]
+        assert abs(e["stock"] - ev[b]) < 1e-4 * ev[b], (b, e, ev)
+        assert abs(e["loop_w0"] - e["stock"]) < 1e-6 * ev[b] and abs(e["loop_w0.3"] - e["stock"]) < 1e-6 * ev[b], e
+
+    R = E.Run(str(d), str(out), "cpu")
+    lp = LP.Loop(LP.layers(R, "ternary"), LP.default_core(R.cfg.num_hidden_layers), 4, R.cfg.hidden_size)
+    torch.manual_seed(1)
+    with torch.no_grad():
+        lp.g.uniform_(0.2, 0.8)
+        for p in lp.params()[1:]:
+            p.add_(0.05 * torch.randn_like(p))
+    ids = R.held_out(str(d / "data.bin"))
+    loss = LP.step(R, lp, ids, "cpu", 1)
+    got = [p.grad.clone() for p in lp.params()]
+    for p in lp.params():
+        p.grad = None
+    h = R.embed(ids)
+    with torch.no_grad():
+        for i in lp.pre:
+            h = LP.run(lp.Ls[i], h)
+        lp.set(lp.core, False)
+        for i in lp.core:
+            h = LP.run(lp.Ls[i], h)
+    h1 = h
+    lp.set(lp.core, True); lp.set(lp.coda, True)
+    for i in lp.core:
+        h = LP.run(lp.Ls[i], h)
+    h = h1 + lp.g * (h - h1)
+    for i in lp.coda:
+        h = LP.run(lp.Ls[i], h)
+    zz = R.logits(h)
+    ref = F.cross_entropy(zz[:, :-1].reshape(-1, zz.shape[-1]), ids[:, 1:].reshape(-1))
+    ref.backward()
+    assert abs(float(ref) - loss) < 1e-5 * loss, (float(ref), loss)
+    for p, g in zip(lp.params(), got):
+        assert torch.allclose(p.grad, g, rtol=1e-3, atol=1e-6 * float(p.grad.abs().max())), \
+            float((p.grad - g).abs().max())
+
+    kw = ["--rank", "4", "--eval-bases", "ternary", "--device", "cpu"]
+    r = LP.main(args + [str(tmp_path / "t"), "--steps", "16", "--batch", "4", "--lr", "1e-2", "--min-lr", "1e-3",
+                        "--warmup", "2"] + kw)
+    ls = [c["loss"] for c in r["curve"]]
+    assert np.mean(ls[-4:]) < np.mean(ls[:4]), ls
+    again = LP.main(args + [str(tmp_path / "b"), "--load", str(tmp_path / "t" / "loop.pt")] + kw)
+    for k, v in r["eval"]["ternary"].items():
+        assert abs(again["eval"]["ternary"][k] - v) < 1e-6 * v, (k, again, r)
