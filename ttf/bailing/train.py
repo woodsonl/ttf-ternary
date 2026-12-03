@@ -14,15 +14,20 @@ arithmetic on the activations), for a model larger than host memory.
 Every --eval-every steps: the held-out loss through the students (ttf.bailing.eval: the conversion's held-out windows
 and head). At step 0 the adapters are zero, so it is ttf.bailing.eval's number for the run; the teachers' held-out
 loss is logged once (the conversion's eval.json "float").
-Output: OUT/A{i}.pt (the adapters, for ttf.bailing.eval --adapters), OUT/curve.json.
+--tune scales: no adapters; the layer loss trains the ternary row and column scales and the norm weights instead
+(ttf.bailing.student.tune_scales), the trits frozen: a cheap step between conversion and adapter recovery. --init DIR:
+start from an earlier run's OUT/A{i}.pt (tuned scales under new adapters), its tensors frozen and saved again with this
+run's.
+Output: OUT/A{i}.pt (the trained tensors, for ttf.bailing.eval --adapters), OUT/curve.json.
   python -m ttf.bailing.train HF_DIR CONV DATA.bin OUT [--steps 200] [--batch 8] [--lr 1e-3] [--rank 16]
+      [--tune adapters|scales] [--init DIR]
 """
 import argparse, json, os, time
 import numpy as np
 import torch
 
 from ttf.bailing.eval import Run, stream
-from ttf.bailing.student import student, teacher, adapters, offload, run
+from ttf.bailing.student import student, teacher, adapters, offload, run, tune_scales, load, canon
 from ttf.q38.train import lr_at
 from ttfconv.bailing import convert as C
 
@@ -115,6 +120,9 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--stream-teachers", action="store_true",
                     help="read each float teacher from the Hub when its layer runs (a model larger than host memory)")
+    ap.add_argument("--tune", choices=("adapters", "scales"), default="adapters",
+                    help="scales: train the ternary row and column scales and the norm weights, no adapters")
+    ap.add_argument("--init", help="an earlier run's OUT: its A{i}.pt loaded (frozen) into the students first")
     a = ap.parse_args(argv)
     if a.threads:
         torch.set_num_threads(a.threads)
@@ -126,13 +134,21 @@ def main(argv=None):
     n = a.layers or cfg.num_hidden_layers
     rules = None if R.Q is None else C.fold_rules(cfg)
     T = Teachers(R, n, R.dt) if a.stream_teachers else [teacher(R.rd, cfg, i, rules, R.Q, "cpu", R.dt) for i in range(n)]
-    S = []
+    S, init = [], []
     for i in range(n):
         blob = torch.load(os.path.join(a.conv, f"L{i}.pt"), map_location="cpu", weights_only=True)
-        S.append(student(cfg, i, blob, R.dt, lora=a.rank, act_bits=a.act_bits))
+        ad = torch.load(os.path.join(a.init, f"A{i}.pt"), map_location="cpu", weights_only=True) if a.init else {}
+        assert not any(k.endswith(".A") for k in ad), "--init: a scales run (its adapters would be replaced)"
+        m = student(cfg, i, blob, R.dt, lora=a.rank if a.tune == "adapters" else 0, act_bits=a.act_bits)
+        m = tune_scales(load(m, ad)) if a.tune == "scales" else load(m, ad)
+        for k, v in m.named_parameters():       # the earlier run's tensors stay as they were
+            if canon(k) in ad:
+                v.requires_grad_(False)
+        S.append(m)
+        init.append(ad)
     opts = [torch.optim.AdamW(list(adapters(m).values()), lr=a.lr, betas=(0.9, 0.95), weight_decay=a.wd) for m in S]
-    log(f"{n} layers: {sum(p.numel() for m in S for p in adapters(m).values()) / 1e6:.1f} M adapter parameters "
-        f"(rank {a.rank}), act bits {a.act_bits}, {dev} {R.dt}")
+    log(f"{n} layers: {sum(p.numel() for m in S for p in adapters(m).values()) / 1e6:.1f} M trainable parameters "
+        f"({a.tune}, rank {a.rank if a.tune == 'adapters' else 0}), act bits {a.act_bits}, {dev} {R.dt}")
     ids_e = R.held_out(a.data)
     held_loss = lambda L: R.loss(stream(L, R.embed(ids_e), dev, a.mb), ids_e, a.mb)
     log(f"teacher held-out loss {held_loss(T):.6f}")
@@ -160,7 +176,8 @@ def main(argv=None):
         log(f"step {step + 1}: kd {np.mean(kd):.4f} (first {kd[0]:.4f}, last {kd[-1]:.4f}), lr {lr:.2e}, "
             f"{time.time() - t0:.1f}s")
     for i, m in enumerate(S):
-        torch.save({k: v.detach().cpu() for k, v in adapters(m).items()}, os.path.join(a.out, f"A{i}.pt"))
+        torch.save({**init[i], **{k: v.detach().cpu() for k, v in adapters(m).items()}},
+                   os.path.join(a.out, f"A{i}.pt"))
     log(f"adapters saved to {a.out}")
     return curve
 

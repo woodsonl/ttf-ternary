@@ -137,6 +137,40 @@ def test_streamed_teachers(conv, tmp_path):
                 assert abs(x[k] - y[k]) < 1e-4 * abs(x[k]), (k, a, b)
 
 
+
+def test_scale_tuning(conv, tmp_path):
+    """--tune scales trains only the ternary row and column scales and the norm weights: step 0 is the converter's
+    ternary loss, the layer loss falls, the stream moves toward the teachers', and the evaluator reads the tensors back.
+    Adapters trained on top (--init) start from the tuned model and save its tensors unchanged beside their own."""
+    d, out, ev = conv
+    args = [str(d), str(out), str(d / "data.bin")]
+    kw = ["--steps", "12", "--batch", "4", "--eval-every", "12", "--lr", "1e-2", "--min-lr", "1e-3", "--warmup", "2",
+          "--device", "cpu"]
+    sc, ad = tmp_path / "scales", tmp_path / "ad"
+    curve = TR.main(args + [str(sc)] + kw + ["--tune", "scales"])
+    held = [c["held_out"] for c in curve if "held_out" in c]
+    kd = [c["kd"] for c in curve if "kd" in c]
+    assert abs(held[0] - ev["ternary"]) < 1e-4 * ev["ternary"], (held, ev)
+    assert np.mean(kd[-4:]) < np.mean(kd[:4]), kd
+    a0 = torch.load(sc / "A0.pt", weights_only=True)
+    assert a0 and all(k.endswith(("row_scale", "col_scale", "norm.weight")) for k in a0), sorted(a0)
+    assert any(k.endswith("row_scale") for k in a0) and any(k.endswith("norm.weight") for k in a0), sorted(a0)
+    R = E.Run(str(d), str(out), "cpu")
+    ids = R.held_out(str(d / "data.bin"))
+    n = R.cfg.num_hidden_layers
+    t = E.stream([TR.teacher(R.rd, R.cfg, i, C.fold_rules(R.cfg), R.Q) for i in range(n)], R.embed(ids), "cpu")
+    err = lambda a: float((E.stream((R.layer(i, 0, a) for i in range(n)), R.embed(ids), "cpu") - t).norm() / t.norm())
+    assert err(str(sc)) < err(None)
+    again = E.main(args + ["--act-bits", "0", "--adapters", str(sc), "--device", "cpu"])
+    assert abs(again - held[-1]) < 1e-4 * held[-1], (again, held)
+    curve2 = TR.main(args + [str(ad)] + kw + ["--rank", "4", "--init", str(sc)])
+    held2 = [c["held_out"] for c in curve2 if "held_out" in c]
+    assert abs(held2[0] - held[-1]) < 1e-4 * held[-1], (held2, held)
+    a1 = torch.load(ad / "A0.pt", weights_only=True)
+    assert all(torch.equal(a1[k], v) for k, v in a0.items()) and any(".lora" in k for k in a1), sorted(a1)
+    final = E.main(args + ["--act-bits", "0", "--adapters", str(ad), "--device", "cpu"])
+    assert abs(final - held2[-1]) < 1e-4 * held2[-1], (final, held2)
+
 def test_loop_adapter(conv, tmp_path):
     """the loop adapter at zero is the stock model, LoopCD included; the streamed gradient matches autograd through the
     whole looped model; training on the ternary students lowers the next-token loss, and the saved adapter reads back"""

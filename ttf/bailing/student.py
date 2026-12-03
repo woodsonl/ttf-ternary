@@ -9,6 +9,8 @@ expert (convert.experts_forward's order), and the layer's remaining tensors from
 file's keys and everything loads strictly. lora > 0: a float adapter A B^T (A [E, N, r] at 0, B [E, r, K]) beside
 each ternary matrix, on its input; the adapters are the module's only trainable parameters.
 teacher(rd, cfg, li, rules, Q): the same shell with the Hub's float layer, folded as the conversion folded it.
+adapters(m) / load(m, sd): the trainable tensors by saved name, and back.
+tune_scales(m): the ternary row and column scales and the norm weights trainable instead (the trits stay frozen).
 run(m, x): the layer on inputs_embeds x [B, T, d] -> [B, T, d].
 """
 import torch
@@ -173,9 +175,38 @@ def teacher(rd, cfg, li, rules=None, Q=None, dev="cpu", dt=torch.float32):
     return m.to(dt).requires_grad_(False).eval()
 
 
+def tune_scales(m):
+    """the student's ternary row and column scales and its norm weights made trainable; the trits, the rest of the
+    float layer and any frozen adapters stay as they are"""
+    for t in m.modules():
+        if isinstance(t, TernaryExperts):
+            t.row_scale.requires_grad_(True)
+            t.col_scale.requires_grad_(True)
+    for n, p in m.named_parameters():
+        if n.endswith("norm.weight"):
+            p.requires_grad_(True)
+    return m
+
+
+def canon(n):
+    """a student tensor's saved name: Adapted's ".t" left out, so tuned scales load into a student with or without
+    adapters"""
+    return n.replace(".t.", ".")
+
+
 def adapters(m):
-    """the student's float adapter parameters {name: tensor}"""
-    return {n: p for n, p in m.named_parameters() if p.requires_grad}
+    """the student's trainable parameters {saved name: tensor}: the float adapters, or the scales and norms
+    (tune_scales)"""
+    return {canon(n): p for n, p in m.named_parameters() if p.requires_grad}
+
+
+def load(m, sd):
+    """saved tensors (adapters()' names) into the student m"""
+    names = {canon(n): n for n in m.state_dict()}
+    unexp = [k for k in sd if k not in names]
+    assert not unexp, unexp[:5]
+    m.load_state_dict({names[k]: v for k, v in sd.items()}, strict=False)
+    return m
 
 
 def offload(m):

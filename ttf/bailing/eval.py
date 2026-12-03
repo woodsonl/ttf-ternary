@@ -15,7 +15,7 @@ import argparse, json, os, time
 import numpy as np
 import torch
 
-from ttf.bailing.student import student, offload, run
+from ttf.bailing.student import student, offload, run, load, canon
 from ttfconv.bailing import convert as C
 from ttfconv.fold import residual_q
 
@@ -48,8 +48,8 @@ class Run:
         r = next((int(v.shape[-1]) for k, v in (ad or {}).items() if k.endswith(".A")), 0)
         m = student(self.cfg, li, blob, self.dt, lora=r, act_bits=act_bits)
         if ad:
-            miss, unexp = m.load_state_dict(ad, strict=False)
-            assert not unexp and not [k for k in miss if ".lora" in k], (li, unexp)
+            load(m, ad)
+            assert all(canon(k) in ad for k, _ in m.named_parameters() if ".lora" in k), li
         return m
 
     def loss(self, hs, ids, mb=4):
